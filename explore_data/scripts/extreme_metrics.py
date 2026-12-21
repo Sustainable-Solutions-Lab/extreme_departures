@@ -1,18 +1,16 @@
-"""Same-sign duration, degree-days, and the departure on the day.
+"""Run measures of warm and cold spells, and the excess of warm days (Ken Caldeira's definitions).
 
-A warm day has a positive departure and a cold day has a negative departure.
-Each value is missing on days of the other sign. The window weights are the
-unnormalized tricube of ``detrending_scale`` steps, with the center day equal
-to 1. Duration and degree-days sum those weights over the consecutive same-sign
-days that contain the day and fall inside the window.
+The window is used only to compute the departures r. These measures use no window and
+no weights. A warm day has r > 0 and a cold day has r < 0; a run is a stretch of
+consecutive days of the same sign. Every day of a run gets the value of the whole run,
+and the other days are missing. The metric names are ``ws_*`` (warm spell) and ``cs_*``
+(cold spell):
 
-Two in-between versions change one thing at a time. ``*_sign_flat`` and ``*_dd_flat``
-keep the window and the run boundaries but give every day in the window the weight 1.
-``*_run_len`` and ``*_run_dd`` use the whole run, with no window and no weights: every
-day of a run gets the length (or the sum of the departures) of its full run.
-
-The excess fraction of warm days is not a same-sign measure. It is one value on
-every day: 2f - 1, with f the window-weighted share of warm days around the day.
+- ``*_day``: the length of the run, in days.
+- ``*_degreeDay``: the sum of r over the run, in K day (negative for cold).
+- ``*_degree``: the mean of r over the run, in K, so that ``_day`` x ``_degree`` = ``_degreeDay``.
+- ``ws_excess``: sign(r) on every day, +1 warm and -1 cold. Its mean over any days is
+  2f - 1, with f the share of warm days. There is only a warm version.
 """
 
 from pathlib import Path
@@ -24,7 +22,7 @@ import xarray as xr
 from scripts.dataset_summary import _time_days
 from scripts.loess_fit import neighborhood_steps
 from scripts.seasonal_cycle import _complete_years
-from scripts.weighted_mean import check_land_cells, tricube_weights, weighted_mean_baseline
+from scripts.weighted_mean import check_land_cells
 
 CHUNK_CELLS = 4000
 TIME_CHUNK = 365
@@ -32,75 +30,26 @@ OUTPUT_DIR = Path(
     "/Users/duanlei/Desktop/File/Research/Github_local/DataCenter"
     "/extreme_departures/output"
 )
-METRIC_NAMES = (
-    "warm_sign",
-    "warm_dd",
-    "warm_day",
-    "cold_sign",
-    "cold_dd",
-    "cold_day",
-    "warm_excess",
-    "warm_sign_flat",
-    "warm_dd_flat",
-    "warm_run_len",
-    "warm_run_dd",
-    "cold_sign_flat",
-    "cold_dd_flat",
-    "cold_run_len",
-    "cold_run_dd",
+SIDE_WORD = {"ws": "warm", "cs": "cold"}
+METRIC_NAMES = tuple(f"{side}_{kind}" for side in SIDE_WORD for kind in ("day", "degreeDay", "degree")) + (
+    "ws_excess",
 )
-METRIC_ATTRS = {
-    "warm_sign": {
-        "units": "weighted days",
-        "long_name": "Length of the consecutive warm days that contain this day",
-    },
-    "cold_sign": {
-        "units": "weighted days",
-        "long_name": "Length of the consecutive cold days that contain this day",
-    },
-    "warm_dd": {
+METRIC_ATTRS = {"ws_excess": {
+    "units": "1",
+    "long_name": "Excess of warm days: sign of the departure, +1 warm and -1 cold (mean is 2f - 1)",
+}}
+for _side, _word in SIDE_WORD.items():
+    METRIC_ATTRS[f"{_side}_day"] = {
+        "units": "days",
+        "long_name": f"Length of the whole {_word} run that contains this day",
+    }
+    METRIC_ATTRS[f"{_side}_degreeDay"] = {
         "units": "K day",
-        "long_name": "Sum of weighted warm departures over that run",
-    },
-    "cold_dd": {
-        "units": "K day",
-        "long_name": "Sum of weighted cold departures over that run",
-    },
-    "warm_day": {
+        "long_name": f"Sum of the departures over the whole {_word} run that contains this day",
+    }
+    METRIC_ATTRS[f"{_side}_degree"] = {
         "units": "K",
-        "long_name": "Departure on the warm day",
-    },
-    "cold_day": {
-        "units": "K",
-        "long_name": "Departure on the cold day",
-    },
-    "warm_excess": {
-        "units": "1",
-        "long_name": "Excess fraction of warm days, 2f - 1, f the window-weighted share of warm days",
-    },
-}
-# the main metric that each in-between metric is compared with
-VARIANT_COUNTERPART = {}
-for _side in ("warm", "cold"):
-    VARIANT_COUNTERPART[f"{_side}_sign_flat"] = f"{_side}_sign"
-    VARIANT_COUNTERPART[f"{_side}_dd_flat"] = f"{_side}_dd"
-    VARIANT_COUNTERPART[f"{_side}_run_len"] = f"{_side}_sign"
-    VARIANT_COUNTERPART[f"{_side}_run_dd"] = f"{_side}_dd"
-    METRIC_ATTRS[f"{_side}_sign_flat"] = {
-        "units": "days in run",
-        "long_name": f"Days of the {_side} run that contains this day, inside the window, all weights 1",
-    }
-    METRIC_ATTRS[f"{_side}_dd_flat"] = {
-        "units": "K day",
-        "long_name": f"Sum of {_side} departures over that run inside the window, all weights 1",
-    }
-    METRIC_ATTRS[f"{_side}_run_len"] = {
-        "units": "days in run",
-        "long_name": f"Length of the whole {_side} run that contains this day",
-    }
-    METRIC_ATTRS[f"{_side}_run_dd"] = {
-        "units": "K day",
-        "long_name": f"Sum of the departures over the whole {_side} run that contains this day",
+        "long_name": f"Mean departure over the whole {_word} run that contains this day",
     }
 
 
@@ -121,13 +70,6 @@ def _metric_path(
     return folder / name
 
 
-def _selected_days(values, positive):
-    """Return the warm days, or the cold days. Missing and zero days are left out."""
-    if positive:
-        return values > 0
-    return values < 0
-
-
 def run_numbers(selected):
     """Return the first day of each run and the run number of every day, along time for each cell.
 
@@ -139,92 +81,31 @@ def run_numbers(selected):
     return first_day, np.cumsum(first_day, axis=0, dtype=np.int32)
 
 
-def _whole_runs(values, positive, degree_days):
-    """Return, on each selected day, the length (or the sum of the departures) of its whole run."""
-    selected = _selected_days(values, positive)
+def _whole_runs(values, positive):
+    """Return the length, and the sum of the departures, of the whole run on each of its days.
+
+    Both are (time, cell), missing on days that are not warm (``positive``) or cold.
+    A run ends at the first day of another sign (or zero, or missing) or at the end of the record.
+    """
+    selected = values > 0 if positive else values < 0
     _, run_number = run_numbers(selected)
-    result = np.full(values.shape, np.nan, dtype=np.float32)
+    length = np.full(values.shape, np.nan, dtype=np.float32)
+    total = np.full(values.shape, np.nan, dtype=np.float32)
     for cell in range(values.shape[1]):
         chosen = selected[:, cell]
         numbers = run_number[chosen, cell]
-        weights = values[chosen, cell] if degree_days else None
-        result[chosen, cell] = np.bincount(numbers, weights=weights)[numbers]
-    return result
+        length[chosen, cell] = np.bincount(numbers)[numbers]
+        total[chosen, cell] = np.bincount(numbers, weights=values[chosen, cell])[numbers]
+    return length, total
 
 
-def _run_sums(values, width, positive, degree_days, weighted=True):
-    """Sum tricube weights, and weight times departure, over each same-sign run.
-
-    With ``weighted=False`` every weight is 1, and the window and the runs stay the same.
-
-    ``values`` has shape (time, cell). A neighbor is included only when every
-    day from the center through that neighbor has the selected sign. Offsets
-    outside the record are left out, and the remaining weights are not
-    renormalized.
-    """
-    selected = _selected_days(values, positive)
-    weights = tricube_weights(width)
-    if not weighted:
-        weights = np.ones_like(weights)
-    half = (int(weights.size) - 1) // 2
-    n_time, n_cell = values.shape
-    prefix = np.zeros((n_time + 1, n_cell), dtype=np.int32)
-    np.cumsum(np.logical_not(selected), axis=0, out=prefix[1:])
-    total_weight = np.zeros((n_time, n_cell), dtype=np.float64)
-    total_weighted = np.zeros((n_time, n_cell), dtype=np.float64) if degree_days else None
-    for offset, weight in enumerate(weights):
-        step = offset - half
-        if step >= 0:
-            end = n_time - step
-            if end <= 0:
-                continue
-            clear = prefix[1 + step : 1 + step + end] - prefix[:end] == 0
-            total_weight[:end] += weight * clear
-            if degree_days:
-                departures = np.where(clear, values[step : step + end], 0.0)
-                total_weighted[:end] += weight * departures
-        else:
-            start = -step
-            if start >= n_time:
-                continue
-            length = n_time - start
-            clear = prefix[start + 1 :] - prefix[:length] == 0
-            total_weight[start:] += weight * clear
-            if degree_days:
-                departures = np.where(clear, values[:length], 0.0)
-                total_weighted[start:] += weight * departures
-    return selected, total_weight, total_weighted
-
-
-def _warm_excess(values, width):
-    """Return 2f - 1, with f the window-weighted share of warm days around each day."""
-    share = weighted_mean_baseline((values > 0).astype(np.float64), width)
-    return np.where(np.isfinite(values), 2.0 * share - 1.0, np.nan).astype(np.float32)
-
-
-def block_metric(values, width, metric_name):
+def block_metric(values, metric_name):
     """Return one metric for departures shaped (time, cell)."""
-    if metric_name == "warm_excess":
-        return _warm_excess(values, width)
-    positive = metric_name.startswith("warm")
-    kind = metric_name.split("_", 1)[1]  # sign, dd, day, sign_flat, dd_flat, run_len or run_dd
-    result = np.full(values.shape, np.nan, dtype=np.float32)
-    if kind == "day":
-        selected = _selected_days(values, positive)
-        result[selected] = values[selected]
-        return result
-    if kind.startswith("run"):
-        return _whole_runs(values, positive, degree_days=kind == "run_dd")
-    degree_days = kind.startswith("dd")
-    selected, total_weight, total_weighted = _run_sums(
-        values,
-        width,
-        positive,
-        degree_days,
-        weighted=not kind.endswith("flat"),
-    )
-    result[selected] = (total_weighted if degree_days else total_weight)[selected]
-    return result
+    if metric_name == "ws_excess":
+        return np.sign(values).astype(np.float32)  # missing stays missing
+    side, kind = metric_name.split("_")
+    length, total = _whole_runs(values, positive=side == "ws")
+    return {"day": length, "degreeDay": total, "degree": total / length}[kind]
 
 
 def _create_metric_file(path, series, width, detrending_scale, metric_name, data_source, departure_source):
@@ -292,7 +173,7 @@ def _write_metric(path, series, detrending_scale, metric_name, data_source, depa
             stop = min(start + CHUNK_CELLS, n_cell)
             print(f"{metric_name}: cells {start}-{stop} of {n_cell}")
             raw = np.asarray(ordered.isel(cell=slice(start, stop)).values, dtype=np.float64)
-            metric[:, start:stop] = block_metric(raw, width, metric_name)
+            metric[:, start:stop] = block_metric(raw, metric_name)
             del raw
     finally:
         dataset.close()
@@ -303,7 +184,8 @@ def _write_metric(path, series, detrending_scale, metric_name, data_source, depa
 def _open_metric(path, metric_name):
     """Open one saved metric and keep the source grid axes on the variable."""
     print("Reading saved file:", path)
-    dataset = xr.open_dataset(path, chunks={})
+    # units "days" would otherwise make xarray decode the run lengths as time differences
+    dataset = xr.open_dataset(path, chunks={}, decode_timedelta=False)
     variable = dataset[metric_name]
     variable.attrs["latitude_axis"] = np.asarray(dataset["latitude_axis"].values)
     variable.attrs["longitude_axis"] = np.asarray(dataset["longitude_axis"].values)
@@ -322,11 +204,8 @@ def extreme_metrics(
 ):
     """Return one metric, reading or writing its NetCDF file.
 
-    The metric is a same-sign measure (``warm_sign``, ``warm_dd``, ``warm_day``, the
-    in-between ``*_sign_flat``, ``*_dd_flat``, ``*_run_len``, ``*_run_dd``, and the cold
-    versions) or the excess fraction of warm days (``warm_excess``).
-
-    The file is ``output/extreme_metrics/{data_source}_{departure_source}_{metric_name}_{detrending_scale}.nc``.
+    ``metric_name`` is one of ``METRIC_NAMES``. The file is
+    ``output/extreme_metrics/{data_source}_{departure_source}_{metric_name}_{detrending_scale}.nc``.
     A test subset with one cell per box is written with ``_test_box<degrees>deg``
     before the extension, so it is never reused as a full run.
     """

@@ -4,15 +4,12 @@ from datetime import datetime
 from pathlib import Path
 
 import cartopy.crs as ccrs
-import contourpy
 import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.collections import LineCollection
 from matplotlib.ticker import MaxNLocator
 from scripts.dataset_summary import land_cells_to_grid
-from scripts.metric_trends import compare_trends
 from scripts.seasonal_cycle import MONTH_START, _day_of_year_index
 from scripts.warming_trend import centered_annual_mean
 
@@ -20,9 +17,7 @@ OUTPUT_DIR = Path(
     "/Users/duanlei/Desktop/File/Research/Github_local/DataCenter"
     "/extreme_departures/output"
 )
-CONTOUR_MAX_TICKS = 8  # colour-bar ticks, which are also the contour levels
-SIGNIFICANT_CONTOUR_COLOR = "purple"
-SIGNIFICANT_CONTOUR_WIDTH = 1.0
+COLORBAR_MAX_TICKS = 8
 _figure_book = None
 _figure_book_path = None
 _figure_book_notes = None
@@ -48,6 +43,7 @@ def _figure_book_record(
     departure_source,
     detrending_scale,
     metric_list,
+    regression_weights,
 ):
     """Return the text that records how this figure book was made."""
     approach = _DEPARTURE_APPROACHES.get(departure_source, str(departure_source))
@@ -61,6 +57,7 @@ def _figure_book_record(
         f"departure_source: {departure_source}\n"
         f"approach: {approach}\n"
         f"detrending_scale: {detrending_scale}\n"
+        f"regression_weights: {regression_weights}\n"
         "metrics:\n"
         f"{metrics}\n"
     )
@@ -72,6 +69,7 @@ def open_figure_book(
     data_resolution,
     detrending_scale,
     metric_list,
+    regression_weights="none",
 ):
     """Choose the figure book for this departure source before the first plot."""
     global _figure_book_path, _figure_book_notes
@@ -90,6 +88,7 @@ def open_figure_book(
         departure_source,
         detrending_scale,
         metric_list,
+        regression_weights,
     )
 
 
@@ -463,13 +462,20 @@ def _cells_on_map(cells, box_degrees):
     return land_cells_to_grid(cells)
 
 
+def _colorbar_levels(vmin, vmax):
+    """Return round ticks within [vmin, vmax] for the colour bar."""
+    ticks = MaxNLocator(nbins=COLORBAR_MAX_TICKS).tick_values(vmin, vmax)
+    return ticks[(ticks >= vmin - 1e-12) & (ticks <= vmax + 1e-12)]
+
+
 def _add_map(fig, position, field, cmap, vmin, vmax):
     """Add an Equal Earth map of a latitude-longitude field; return its axes and mesh."""
     ax = fig.add_subplot(*position, projection=ccrs.EqualEarth())
+    values = np.asarray(field.values, dtype=np.float64)
     mesh = ax.pcolormesh(
         field.longitude,
         field.latitude,
-        np.ma.masked_invalid(np.asarray(field.values, dtype=np.float64)),
+        np.ma.masked_invalid(values),
         transform=ccrs.PlateCarree(),
         shading="auto",
         cmap=cmap,
@@ -480,11 +486,13 @@ def _add_map(fig, position, field, cmap, vmin, vmax):
     return ax, mesh
 
 
-def plot_period_means(metrics, box_degrees=None):
+def plot_period_means(metrics, box_degrees=None, cell_mean=None):
     """Map the mean over time of each variable and plot its zonal mean.
 
     With ``box_degrees`` the land cells are placed on boxes of that size. A cell
     alone in its box keeps its value, and cells that share a box are averaged.
+    ``cell_mean`` (a per-cell mean, such as the spell mean from the regression) is
+    mapped instead of the mean over all days.
     """
     names = list(metrics.data_vars)
     if not names:
@@ -492,10 +500,12 @@ def plot_period_means(metrics, box_degrees=None):
     fig = plt.figure(figsize=(11, 3.2 * len(names)), layout="constrained")
     metric_name = str(metrics.attrs.get("metric_name", names[0]))
     fig.suptitle(metric_name)
+    mean_word = "day mean" if cell_mean is None else "spell mean"
     for index, name in enumerate(names):
         metric = metrics[name]
         if "cell" in metric.dims:
-            field = _cells_on_map(_cell_time_mean(metric), box_degrees)
+            cells = _cell_time_mean(metric) if cell_mean is None else cell_mean
+            field = _cells_on_map(cells, box_degrees)
         else:
             field = metric.mean(dim="time", skipna=True)
         values = np.asarray(field.values, dtype=np.float64)
@@ -512,7 +522,7 @@ def plot_period_means(metrics, box_degrees=None):
         )
         area = _cosine_cell_mean(values, latitude)
         ax.set_title(
-            f"{metric.attrs.get('long_name', name)}: area mean {area:.2f}",
+            f"{metric.attrs.get('long_name', name)}: area mean of the {mean_word} {area:.2f}",
             fontsize=9,
         )
         fig.colorbar(mesh, ax=ax, shrink=0.8, label=metric.attrs.get("units", ""))
@@ -531,229 +541,73 @@ def plot_period_means(metrics, box_degrees=None):
     _save_figure(fig, f"period_means_{metric_name}.png")
 
 
-def _colorbar_levels(vmin, vmax):
-    """Return round ticks within [vmin, vmax]: the colour-bar ticks and the contour levels."""
-    ticks = MaxNLocator(nbins=CONTOUR_MAX_TICKS).tick_values(vmin, vmax)
-    return ticks[(ticks >= vmin - 1e-12) & (ticks <= vmax + 1e-12)]
-
-
-def _increasing_axes(field):
-    """Return the field with increasing latitude and longitude wrapped to -180...180.
-
-    Contouring needs increasing axes, and a line that crosses 180 degrees would be
-    drawn across the whole map. The source grid runs from 90 to -90 and from 0 to 360.
-    """
-    longitude = (field.longitude.values + 180.0) % 360.0 - 180.0
-    return field.assign_coords(longitude=longitude).sortby("longitude").sortby("latitude")
-
-
-def _contour_segments(latitude, longitude, field, levels):
-    """Return the line pieces, shape (n, 2, 2) in longitude and latitude, of the contours at ``levels``."""
-    generator = contourpy.contour_generator(longitude, latitude, np.ma.masked_invalid(field))
-    pieces = [
-        np.stack([line[:-1], line[1:]], axis=1)
-        for level in levels
-        for line in generator.lines(level)
-    ]
-    return np.concatenate(pieces + [np.empty((0, 2, 2))])
-
-
-def _contour_significant(ax, field, significant, levels):
-    """Draw the contours of ``field`` at ``levels`` only where the nearby box is significant.
-
-    ``field`` and ``significant`` (1 where significant, 0 where not, missing where there
-    is no p-value) share one regular grid with increasing axes. The field is contoured
-    once, and each piece of line is kept if the box nearest its midpoint is significant.
-    """
-    latitude = field.latitude.values
-    longitude = field.longitude.values
-    pieces = _contour_segments(latitude, longitude, field.values, levels)
-    middle = pieces.mean(axis=1)
-    row = np.rint((middle[:, 1] - latitude[0]) / (latitude[1] - latitude[0])).astype(int)
-    column = np.rint((middle[:, 0] - longitude[0]) / (longitude[1] - longitude[0])).astype(int)
-    flag = significant.values[
-        np.clip(row, 0, latitude.size - 1), np.clip(column, 0, longitude.size - 1)
-    ]
-    keep = flag > 0.5  # missing p-values give False
-    if not keep.any():
-        return
-    projected = ax.projection.transform_points(
-        ccrs.PlateCarree(), pieces[keep, :, 0], pieces[keep, :, 1]
-    )[..., :2]
-    ax.add_collection(
-        LineCollection(
-            projected,
-            colors=SIGNIFICANT_CONTOUR_COLOR,
-            linewidths=SIGNIFICANT_CONTOUR_WIDTH,
-            linestyles="solid",
-        ),
-        autolim=False,
-    )
-
-
-def _trend_notes(result):
-    """Return the text that sums up the significance of one trend map."""
+def _trend_row_title(label, result):
+    """Return the title of the left map of one row: the period and its significance numbers."""
     a = result.attrs
-    if a.get("regression_scale", "daily") == "annual":
-        header = (
-            "Regression of the yearly mean of the metric\n"
-            "on the calendar-year global mean temperature\n"
-            "(land and ocean).\n"
-            f"Years used: {a['first_year']} to {a['last_year']} ({a['n_years']} years).\n"
-        )
-    else:
-        header = (
-            "Daily regression on the centered 365-day\n"
-            "global mean temperature (land and ocean).\n"
-            f"Days used: {a['first_day']} to {a['last_day']}\n"
-            f"({a['n_years']} whole years in the shuffle test).\n"
-        )
     return (
-        header
-        + "\n"
-        f"p <= 0.05 on {a['area_p']:.0%} of the area\n"
-        f"({a['area_p_pos']:.0%} positive slope, {a['area_p_neg']:.0%} negative).\n"
-        f"Chance alone, 95th percentile: {a['chance_95pct']:.0%}.\n"
-        f"Field p-value: {a['field_p']:.3f}.\n"
-        f"FDR (q = 0.10): {a['area_fdr']:.0%} of the area.\n"
-        f"Mean year-to-year correlation: {a['mean_rho']:.2f}.\n"
-        f"Mean effective number of years: {a['mean_n_eff']:.0f}.\n"
-        "\n"
-        "Purple contours (at the colour-bar ticks) are\n"
-        "drawn only where p <= 0.05 (whole-year shuffles,\n"
-        "widened for year-to-year correlation).\n"
-        "Areas are weighted by cos(latitude)."
+        f"{label}: p <= 0.05 on {a['area_p']:.0%} of the area "
+        f"(field p {a['field_p']:.3f}, FDR {a['area_fdr']:.0%})"
     )
 
 
-def plot_warming_trend_relationship(result, box_degrees=None):
-    """Map the slope on global temperature and the slope as a percentage of the mean.
+def _column_limit(fields):
+    """Return the colour limit of one column: the 98th percentile of the absolute values of all rows."""
+    values = np.concatenate([np.asarray(f.values, dtype=np.float64).ravel() for f in fields])
+    values = np.abs(values[np.isfinite(values)])
+    limit = float(np.percentile(values, 98)) if values.size else 0.0
+    return limit if limit > 0 else 1.0
 
-    The slope is contoured at the colour-bar ticks, with lines drawn only where
-    p <= 0.05. The percentage is the slope divided by the size of the mean, so a
-    colder cold-side metric shows as negative; it is left out for ``warm_excess``, whose
-    mean is near zero. The mean itself is mapped by ``plot_period_means``. The page
-    goes into the figure book.
+
+def plot_warming_trend_pages(results, box_degrees=None, only_significant=False):
+    """Map the slope on global temperature for several regressions of one metric on one page.
+
+    ``results`` maps a label ("Annual", "DJF", ...) to the dataset of one regression, in
+    the order of the rows. The left column is the slope and the right column the slope as
+    a percentage of the mean (left out for ``ws_excess``, whose mean is near zero). Each
+    column has one colour scale for all rows. With ``only_significant`` only the cells with
+    p <= 0.05 are drawn. The page goes into the figure book.
     """
-    metric_name = str(result.attrs["metric_name"])
-    units = result.attrs["metric_units"]
-    p = result["p"]
-    significant = p.copy(data=np.where(np.isfinite(p.values), p.values <= 0.05, np.nan))
-    flags = _increasing_axes(_cells_on_map(significant, box_degrees))
-    panels = [(result["slope"], f"Slope on global mean temperature, {units} per K")]
-    if metric_name != "warm_excess":
-        percent = result["rel_slope"].copy(data=100 * result["rel_slope"].values)
-        panels.append((percent, "Slope as % of the size of the mean, per K"))
-    fig = plt.figure(figsize=(5.5 * len(panels) + 3.5, 4.5), layout="constrained")
-    scale = result.attrs.get("regression_scale", "daily")
+    first = next(iter(results.values()))
+    metric_name = str(first.attrs["metric_name"])
+    units = first.attrs["metric_units"]
+    equal = first.attrs.get("regression_weights", "none") == "equal"
+    columns = [("slope", f"slope, {units} per K", 1.0)]
+    if metric_name != "ws_excess":
+        columns.append(("rel_slope", "slope as % of the mean, per K", 100.0))
+    fields = {
+        label: [_cells_on_map(result[name].copy(data=factor * result[name].values), box_degrees) for name, _, factor in columns]
+        for label, result in results.items()
+    }
+    limits = [_column_limit([fields[label][c] for label in results]) for c in range(len(columns))]
+    fig = plt.figure(figsize=(5.5 * len(columns) + 0.5, 2.7 * len(results) + 1.5), layout="constrained")
     fig.suptitle(
-        f"{metric_name}: {result.attrs['metric_long_name']} ({scale} regression)", fontsize=10
+        f"{metric_name}: {first.attrs['metric_long_name']}\n"
+        "Daily regression on the centered 365-day global mean temperature; a season uses only the days of its months.\n"
+        + ("Only cells with p <= 0.05 are drawn." if only_significant else "All cells are drawn.")
+        + " p from whole-year shuffles, widened for year-to-year correlation."
+        + (" Each day is weighted 1/L' (L' = days of its spell in the regression), so each spell counts once." if equal else ""),
+        fontsize=8,
     )
-    grid = fig.add_gridspec(1, len(panels) + 1, width_ratios=[1] * len(panels) + [0.55])
-    for index, (cells, title) in enumerate(panels):
-        field = _cells_on_map(cells, box_degrees)
-        finite = np.asarray(field.values, dtype=np.float64)
-        finite = finite[np.isfinite(finite)]
-        vmax = float(np.percentile(np.abs(finite), 98)) if finite.size else 0.0
-        vmax = vmax if vmax > 0 else 1.0
-        levels = _colorbar_levels(-vmax, vmax)
-        ax, mesh = _add_map(fig, (grid[0, index],), field, "RdBu_r", -vmax, vmax)
-        _contour_significant(ax, _increasing_axes(field), flags, levels)
-        ax.set_title(title, fontsize=9)
-        fig.colorbar(mesh, ax=ax, shrink=0.8, orientation="horizontal", pad=0.05, ticks=levels)
-    notes = fig.add_subplot(grid[0, len(panels)])
-    notes.axis("off")
-    notes.text(0.0, 1.0, _trend_notes(result), va="top", ha="left", fontsize=9)
-    _save_figure(fig, f"warming_trend_{scale}_{metric_name}.png")
-
-
-def _comparison_notes(first, second, first_label, second_label, comparison, unit_text):
-    """Return the text that sums up the comparison of two regressions."""
-    shares = comparison["shares"]
-    return (
-        f"Slopes of the {first.attrs['n_years']} whole years ({first_label}) and the\n"
-        f"{second.attrs['n_years']} years ({second_label}), {unit_text}\n"
-        "per K of global mean temperature.\n"
-        "Cells weighted by cos(latitude).\n"
-        "\n"
-        f"Pattern correlation of the slopes: {comparison['correlation']:.2f}\n"
-        f"Slope of {second_label} on {first_label} slopes: {comparison['ratio']:.2f}\n"
-        "\n"
-        "Area with p <= 0.05:\n"
-        f"  in both:        {shares['both']:.1%}\n"
-        f"  {first_label} only: {shares['first_only']:.1%}\n"
-        f"  {second_label} only: {shares['second_only']:.1%}\n"
-        f"  in neither:     {shares['neither']:.1%}\n"
-        f"Same sign where both are significant: {comparison['same_sign']:.0%}\n"
-        "\n"
-        f"Field p-value: {first_label} {first.attrs['field_p']:.3f}, "
-        f"{second_label} {second.attrs['field_p']:.3f}\n"
-        f"Mean year-to-year correlation: {first_label} {first.attrs['mean_rho']:.2f}, "
-        f"{second_label} {second.attrs['mean_rho']:.2f}"
-    )
-
-
-def plot_trend_comparison(first, second, first_label, second_label, field="slope"):
-    """Compare two regressions of one metric: slopes, p-values and shares.
-
-    ``field`` is ``slope`` (in the units of the metric per K) or ``rel_slope`` (in % per K,
-    for two metrics of different units). Left, each cell's slope in the first regression
-    against the second; middle, the two p-values (clipped at 1e-4); right, the numbers.
-    Colours show where p <= 0.05: in both, in the first only, in the second only, or in
-    neither. The page goes into the figure book.
-    """
-    first_name = str(first.attrs["metric_name"])
-    second_name = str(second.attrs["metric_name"])
-    if field == "rel_slope":
-        factor, unit_text = 100.0, "% per K"
-    else:
-        factor, unit_text = 1.0, f"{first.attrs['metric_units']} per K"
-    comparison = compare_trends(first, second, field)
-    category = comparison["category"]
-    slope_1, slope_2 = factor * first[field].values, factor * second[field].values
-    p_1, p_2 = first["p"].values, second["p"].values
-    classes = (
-        (0, "0.6", "in neither"),
-        (1, "darkorange", f"{first_label} only"),
-        (2, "teal", f"{second_label} only"),
-        (3, SIGNIFICANT_CONTOUR_COLOR, "both"),
-    )
-    fig = plt.figure(figsize=(15, 4.8), layout="constrained")
-    fig.suptitle(
-        f"{first_name} ({first_label}) and {second_name} ({second_label}): "
-        "regression on global mean temperature",
-        fontsize=10,
-    )
-    grid = fig.add_gridspec(1, 3, width_ratios=[1, 1, 0.9])
-    slopes = fig.add_subplot(grid[0, 0])
-    pvalues = fig.add_subplot(grid[0, 1])
-    for code, color, label in classes:  # in order, so that the significant cells lie on top
-        chosen = category == code
-        keywords = dict(s=6, color=color, alpha=0.6, rasterized=True)
-        slopes.scatter(slope_1[chosen], slope_2[chosen], label=f"{label} ({chosen.sum()})", **keywords)
-        pvalues.scatter(np.clip(p_1[chosen], 1e-4, 1), np.clip(p_2[chosen], 1e-4, 1), **keywords)
-    largest = np.nanmax(np.abs(np.concatenate([slope_1, slope_2])))
-    largest = largest if np.isfinite(largest) and largest > 0 else 1.0
-    slopes.plot([-largest, largest], [-largest, largest], color="black", lw=0.6)
-    slopes.axhline(0, color="0.8", lw=0.5)
-    slopes.axvline(0, color="0.8", lw=0.5)
-    slopes.set_xlabel(f"{first_name} ({first_label}), {unit_text}")
-    slopes.set_ylabel(f"{second_name} ({second_label}), {unit_text}")
-    slopes.set_title("Slope of each cell", fontsize=9)
-    slopes.legend(fontsize=7, frameon=False, title="p <= 0.05 in")
-    pvalues.set_xscale("log")
-    pvalues.set_yscale("log")
-    pvalues.plot([1e-4, 1], [1e-4, 1], color="black", lw=0.6)
-    pvalues.axvline(0.05, color="0.5", lw=0.6, ls="--")
-    pvalues.axhline(0.05, color="0.5", lw=0.6, ls="--")
-    pvalues.set_xlabel(f"p, {first_label}")
-    pvalues.set_ylabel(f"p, {second_label}")
-    pvalues.set_title("p-value of each cell", fontsize=9)
-    notes = fig.add_subplot(grid[0, 2])
-    notes.axis("off")
-    text = _comparison_notes(first, second, first_label, second_label, comparison, unit_text)
-    notes.text(0.0, 1.0, text, va="top", ha="left", fontsize=9)
-    _save_figure(fig, f"trend_comparison_{second_name}.png")
+    grid = fig.add_gridspec(len(results), len(columns))
+    axes = [[] for _ in columns]
+    meshes = [None] * len(columns)
+    for row, (label, result) in enumerate(results.items()):
+        significant = _cells_on_map(result["p"], box_degrees).values <= 0.05  # missing p gives False
+        for c, (_, column_title, _) in enumerate(columns):
+            field = fields[label][c]
+            if only_significant:
+                field = field.where(significant)  # the other cells become blank
+            ax, meshes[c] = _add_map(fig, (grid[row, c],), field, "RdBu_r", -limits[c], limits[c])
+            ax.set_title(_trend_row_title(label, result) if c == 0 else f"{label}: {column_title}", fontsize=8)
+            axes[c].append(ax)
+    for c, (_, column_title, _) in enumerate(columns):
+        levels = _colorbar_levels(-limits[c], limits[c])
+        fig.colorbar(
+            meshes[c], ax=axes[c], shrink=0.8, orientation="horizontal", pad=0.03,
+            ticks=levels, label=column_title,
+        )
+    suffix = ("_eqw" if equal else "") + ("_only_significant" if only_significant else "")
+    _save_figure(fig, f"warming_trend_pages_{metric_name}{suffix}.png")
 
 
 def plot_global_temperature(warming_trend):
@@ -778,41 +632,6 @@ def plot_global_temperature(warming_trend):
     ax.legend(frameon=False)
     ax.set_title("Area-weighted global mean temperature")
     _save_figure(fig, "global_temperature.png")
-
-
-def plot_sample_cells_annual_fit(
-    tavg_filtered,
-    series,
-    baseline,
-    series_label,
-    baseline_label,
-    title,
-    filename,
-):
-    """Plot annual means of a series and its fitted baseline at 16 cells."""
-    chosen = _choose_spread_cells(tavg_filtered, n_lat=4, n_lon=4, n_cells=16)
-    series_annual = series.groupby("time.year").mean()
-    baseline_annual = baseline.groupby("time.year").mean()
-    years = series_annual.year.values
-
-    fig, axes = plt.subplots(4, 4, figsize=(20, 12), sharex=True)
-    for ax, (lat_i, lon_i) in zip(axes.ravel(), chosen):
-        cell = series_annual.isel(latitude=lat_i, longitude=lon_i)
-        fitted = baseline_annual.isel(latitude=lat_i, longitude=lon_i)
-        ax.plot(years, cell.values, linewidth=1.0, label=series_label)
-        ax.plot(years, fitted.values, linewidth=1.0, label=baseline_label)
-        ax.set_title(
-            f"{float(cell.latitude):.1f}, {float(cell.longitude):.1f}",
-            fontsize=8,
-        )
-    axes.ravel()[0].legend(fontsize=6)
-    for ax in axes[-1, :]:
-        ax.set_xlabel("Year")
-    for ax in axes[:, 0]:
-        ax.set_ylabel("K")
-    fig.suptitle(title)
-    fig.tight_layout()
-    _save_figure(fig, filename)
 
 
 def _seasonal_anomaly_curves(tavg_filtered, tavg_departures, chosen, start_year, end_year):

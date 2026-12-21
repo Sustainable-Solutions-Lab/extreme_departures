@@ -27,23 +27,6 @@ def get_warming_trend(temperature):
     return mean
 
 
-def annual_mean(global_mean):
-    """Return the mean of each calendar year of the daily global temperature.
-
-    Every year is expected to have 365 days (29 February is removed). A year
-    without 365 finite days is missing, so a partial year never enters.
-    """
-    if "time" not in global_mean.dims:
-        raise ValueError("global_mean is missing the time dimension.")
-    by_year = global_mean.groupby("time.year")
-    complete = by_year.count() == 365
-    result = by_year.mean().where(complete)
-    result.name = "annual_global_mean"
-    result.attrs["units"] = "K"
-    result.attrs["long_name"] = "Calendar-year global mean temperature"
-    return result
-
-
 def centered_annual_mean(global_mean):
     """Return a centered 365-day mean of the daily global temperature.
 

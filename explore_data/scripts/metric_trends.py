@@ -22,30 +22,34 @@ and regress_grid.py). For each land cell:
 Differences from the colleague's code: the slope in the map is the slope in the test;
 the weights are cos(latitude) only; the days are those where G exists (G is a centered
 365-day mean, so it is missing in the first and last 182 days); only the main p-value
-and all days are computed; the year-to-year correlation uses the same adjusted metric,
+is computed, for all days and for each season (DJF, MAM, JJA, SON); the year-to-year correlation uses the same adjusted metric,
 adjusted G and slope as the test.
 
-The annual regression (``get_annual_trend_relationship``) is the same test on yearly
-values: the calendar-year mean of the metric over its valid days against the
-calendar-year mean of G, with the years shuffled. It covers the whole calendar years
-1960-2025, the daily one about Jul 1960 to Jun 2026. ``compare_trends`` compares the two.
+A season is the same test with the days of the other months set to missing
+(``get_season_trend_relationship``).
+
+Day weights (``regression_weights``): "none" gives every day weight 1. "equal" gives every
+day of a spell weight 1/L', where L' is the number of days of that spell that enter the
+regression, so each spell counts once instead of once per day. The slope, the day-of-year
+mean, the shuffled slopes, the year-to-year correlation and the mean all use the weights.
 """
 
 import numpy as np
 import xarray as xr
 from scipy import stats
 
-from scripts.extreme_metrics import OUTPUT_DIR
+from scripts.extreme_metrics import OUTPUT_DIR, _whole_runs
 from scripts.loess_fit import neighborhood_steps
 from scripts.seasonal_cycle import _day_of_year_index
 from scripts.weighted_mean import tricube_weights
 
 YEAR = 365
 N_PER_OFFSET = 20  # daily regression: shuffles for each year start
-N_ANNUAL_SHUFFLES = 1000  # annual regression: shuffles of the years
 SEED = 12345
 CELL_CHUNK = 500
 PHASE_STEP = 7  # start days of the yearly blocks for rho: 0, 7, 14, ...
+REGRESSION_WEIGHTS = ("none", "equal")  # "equal": each day weighs 1/L', so each spell counts once
+SEASONS = {"DJF": (12, 1, 2), "MAM": (3, 4, 5), "JJA": (6, 7, 8), "SON": (9, 10, 11)}
 SIGNIFICANCE_P = 0.05
 FDR_Q = 0.10
 
@@ -58,31 +62,57 @@ def _trend_path(
     test_box_degrees=None,
     tag="",
 ):
-    """Return the saved file for the trends of one metric (``tag`` is "_annual" for the annual regression)."""
+    """Return the saved file for the trends of one metric (``tag`` is "" for all days and "_<season>" for a season, then "_eqw" for equal spell weights)."""
     suffix = f"_test_box{test_box_degrees:g}deg" if test_box_degrees else ""
     name = f"{data_source}_{departure_source}_{metric_name}_{detrending_scale}{tag}{suffix}.nc"
     return OUTPUT_DIR / "metric_trends" / name
 
 
-def _day_of_year_mean(values, valid, day, width):
-    """Mean of ``values`` for each calendar day over the valid days, smoothed around the year.
+def _weights_tag(regression_weights):
+    """Return the file-name tag of the day weights: "" for ``none`` (the original names), "_eqw" for ``equal``."""
+    if regression_weights not in REGRESSION_WEIGHTS:
+        raise ValueError(f"regression_weights must be one of {REGRESSION_WEIGHTS}: {regression_weights}")
+    return "" if regression_weights == "none" else "_eqw"
 
-    ``values`` and ``valid`` are (time, cell). The 365 calendar means are smoothed with
-    the tricube window, which wraps from 31 December to 1 January. Sums and counts are
-    smoothed alike, so a calendar day with fewer valid days weighs less. The result is
-    returned for every day, shape (time, cell).
+
+def _day_weights(values, regression_weights):
+    """Return the weight of each day, shape (time, cell); days that are missing have weight 0.
+
+    ``none``: every day weighs 1. ``equal``: every day weighs 1/L', with L' the number of days
+    of its spell that are in ``values`` (the days that enter the regression), so each spell
+    weighs 1 in total. A spell is a run of consecutive finite days of the same sign (the days
+    of the other sign are missing in ``ws_*`` and ``cs_*``; ``ws_excess`` has runs of +1 and of -1).
+    A day with exactly zero value belongs to no spell and gets weight 0.
     """
-    weights = tricube_weights(width)
+    finite = np.isfinite(values)
+    if regression_weights == "none":
+        return finite.astype(np.float64)
+    if regression_weights != "equal":
+        raise ValueError(f"regression_weights must be one of {REGRESSION_WEIGHTS}: {regression_weights}")
+    sign = np.sign(values)
+    length = np.fmax(_whole_runs(sign, True)[0], _whole_runs(sign, False)[0])  # NaN outside spells
+    return np.where(np.isfinite(length), 1.0 / length, 0.0)
+
+
+def _day_of_year_mean(values, weights, day, width):
+    """Weighted mean of ``values`` for each calendar day, smoothed around the year.
+
+    ``values`` and ``weights`` are (time, cell); days with weight 0 are left out. The 365
+    calendar means are smoothed with the tricube window, which wraps from 31 December to
+    1 January. Sums and weights are smoothed alike, so a calendar day with less weight
+    counts less. The result is returned for every day, shape (time, cell).
+    """
+    kernel = tricube_weights(width)
     half = (width - 1) // 2
     total = np.zeros((YEAR, values.shape[1]))
     count = np.zeros((YEAR, values.shape[1]))
     for calendar_day in range(YEAR):
         rows = day == calendar_day
-        total[calendar_day] = np.where(valid[rows], values[rows], 0.0).sum(axis=0)
-        count[calendar_day] = valid[rows].sum(axis=0)
+        total[calendar_day] = np.where(weights[rows] > 0, values[rows] * weights[rows], 0.0).sum(axis=0)
+        count[calendar_day] = weights[rows].sum(axis=0)
     around = (np.arange(YEAR)[:, None] + np.arange(-half, half + 1)) % YEAR
-    smooth_total = np.einsum("k,dkc->dc", weights, total[around])
-    smooth_count = np.einsum("k,dkc->dc", weights, count[around])
+    smooth_total = np.einsum("k,dkc->dc", kernel, total[around])
+    smooth_count = np.einsum("k,dkc->dc", kernel, count[around])
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = smooth_total / smooth_count
     return mean[day]
@@ -111,19 +141,20 @@ def _yearly_sums(array, start):
     return rows.reshape(n_years, YEAR, -1).sum(axis=1)
 
 
-def _slope_and_null(adjusted, valid, g_adjusted, width, permutations):
+def _slope_and_null(adjusted, weights, g_adjusted, width, permutations):
     """Return the slope on G, and the slopes of the shuffled years.
 
-    ``adjusted`` is the adjusted metric (zero on days that are not valid), ``valid`` the
-    valid days, both (time, cell); ``g_adjusted`` is (time, 1). ``permutations`` is
-    (year start, shuffle, year): the year that moves into each place.
+    ``adjusted`` is the adjusted metric times the day weight (zero on days that are not
+    valid), ``weights`` the day weights, both (time, cell); ``g_adjusted`` is (time, 1).
+    ``permutations`` is (year start, shuffle, year): the year that moves into each place.
 
-    For each year start, the slope is sum(g y) / sum(g g) over the valid days of whole
-    years. A shuffled slope uses block sums of y and valid-day counts, with G replaced by
-    its block mean, since G hardly changes within a block.
+    For each year start, the slope is sum(g w y) / sum(g g w) over the days of whole
+    years. A shuffled slope uses block sums of w y and w, with G replaced by its block
+    mean, since G hardly changes within a block. With weights of 0 and 1 this is the plain
+    regression on the valid days.
     """
     n_start, _, n_years = permutations.shape
-    counts = valid.astype(np.int32)
+    counts = weights
     sizes = _block_sizes(width)[None, :, None]
     slopes, null = [], []
     for start in range(n_start):
@@ -141,7 +172,7 @@ def _slope_and_null(adjusted, valid, g_adjusted, width, permutations):
     return np.mean(slopes, axis=0), np.array(null)
 
 
-def _year_correlation(score, valid):
+def _year_correlation(score, weights):
     """Return rho and the effective number of years from yearly sums of the regression score.
 
     The years are 365-day blocks cut from start days 0, 7, 14, ... of the record. For
@@ -154,7 +185,7 @@ def _year_correlation(score, valid):
     n_eff_sum = np.zeros(score.shape[1])
     for start in starts:
         sums = _yearly_sums(score, start)
-        used = _yearly_sums(valid, start) > 0
+        used = _yearly_sums(weights, start) > 0
         n_used = np.maximum(used.sum(axis=0), 1)
         centered = np.where(used, sums - sums.sum(axis=0) / n_used, 0.0)
         spread = (centered**2).sum(axis=0)
@@ -171,7 +202,7 @@ def _significance(slope, null, rho, n_eff):
 
     ``null`` holds the shuffled slopes, shape (shuffle, cell). The spread of the shuffled
     slopes is widened by sqrt((1 + rho) / (1 - rho)) for year-to-year correlation, and
-    the t-test has n_eff - 2 degrees of freedom. Used by the daily and the annual regression.
+    the t-test has n_eff - 2 degrees of freedom. Used by the daily regression, for all days and for each season.
     """
     with np.errstate(invalid="ignore", divide="ignore"):
         null_sd = np.sqrt(np.mean(null**2, axis=0))
@@ -183,19 +214,21 @@ def _significance(slope, null, rho, n_eff):
     return null_sd, p, crit
 
 
-def _trend_chunk(values, g_adjusted, day, width, permutations):
+def _trend_chunk(values, g_adjusted, day, width, permutations, regression_weights):
     """Return the slope, p-value and related fields for a block of cells, and the shuffled slopes.
 
     ``values`` is the metric on the days where G exists, shape (time, cell), with
-    missing values on days where the metric is not defined.
+    missing values on days where the metric is not defined. Each day is weighted by
+    ``_day_weights``; ``mean`` is the weighted mean (the spell mean for ``equal``).
     """
-    valid = np.isfinite(values)
-    adjusted = np.where(valid, values - _day_of_year_mean(values, valid, day, width), 0.0)
+    weights = _day_weights(values, regression_weights)
+    used = weights > 0
     with np.errstate(invalid="ignore", divide="ignore"):
-        slope, null = _slope_and_null(adjusted, valid, g_adjusted, width, permutations)
-        score = np.where(valid, adjusted - slope * g_adjusted, 0.0) * g_adjusted
-        rho, n_eff = _year_correlation(score, valid)
-        mean = np.where(valid, values, 0.0).sum(axis=0) / valid.sum(axis=0)
+        adjusted = np.where(used, weights * (values - _day_of_year_mean(values, weights, day, width)), 0.0)
+        slope, null = _slope_and_null(adjusted, weights, g_adjusted, width, permutations)
+        score = np.where(used, adjusted - slope * weights * g_adjusted, 0.0) * g_adjusted
+        rho, n_eff = _year_correlation(score, weights)
+        mean = np.where(used, weights * values, 0.0).sum(axis=0) / weights.sum(axis=0)
     null_sd, p, crit = _significance(slope, null, rho, n_eff)
     fields = {
         "slope": slope,
@@ -251,12 +284,11 @@ def _field_significance(p, slope, fdr, weight, shuffle_area):
     return result
 
 
-def _run_chunks(series, rows, chunk_function, dim="time"):
+def _run_chunks(series, rows, chunk_function):
     """Apply ``chunk_function`` to blocks of cells and return the fields and the shuffle areas.
 
-    ``rows`` selects the steps along ``dim`` ("time" for daily values, "year" for yearly
-    values) of ``series`` that are read. The function takes the values (``dim``, cell)
-    and returns a dict of per-cell fields (with ``p`` and ``crit``) and the shuffled
+    ``rows`` selects the days of ``series`` that are read. The function takes the values
+    (time, cell) and returns a dict of per-cell fields (with ``p`` and ``crit``) and the shuffled
     slopes (shuffle, cell). The shuffle areas, shape (2, shuffle), are the
     weight of the cells whose shuffled slope is beyond +crit and beyond -crit.
     """
@@ -266,8 +298,8 @@ def _run_chunks(series, rows, chunk_function, dim="time"):
     for start in range(0, n_cell, CELL_CHUNK):
         stop = min(start + CELL_CHUNK, n_cell)
         print(f"{series.name} trend: cells {start}-{stop} of {n_cell}")
-        block = series.isel({dim: rows, "cell": slice(start, stop)})
-        values = np.asarray(block.transpose(dim, "cell").values, dtype=np.float64)
+        block = series.isel(time=rows, cell=slice(start, stop))
+        values = np.asarray(block.transpose("time", "cell").values, dtype=np.float64)
         result, null = chunk_function(values)
         if shuffle_area is None:
             fields = {name: np.full(n_cell, np.nan) for name in result}
@@ -292,7 +324,7 @@ def _trend_dataset(series, fields, shuffle_area, attrs):
     slope, mean, p = fields["slope"], fields["mean"], fields["p"]
     with np.errstate(invalid="ignore", divide="ignore"):
         relative = slope / np.abs(mean)
-    if metric_name == "warm_excess":
+    if metric_name == "ws_excess":
         relative[:] = np.nan  # its mean is near zero, so a percentage has no meaning
     fdr = fdr_mask(p)
     w = _area_weights(p, weight)
@@ -323,8 +355,12 @@ def _trend_dataset(series, fields, shuffle_area, attrs):
     return dataset
 
 
-def _compute_trends(series, warming_series, detrending_scale):
-    """Return the regression of one metric (time, cell) on G, for every cell, as a Dataset."""
+def _compute_trends(series, warming_series, detrending_scale, regression_weights="none"):
+    """Return the regression of one metric (time, cell) on G, for every cell, as a Dataset.
+
+    ``regression_weights`` is "none" (each day weighs 1) or "equal" (each spell weighs 1).
+    """
+    _weights_tag(regression_weights)  # checks the value
     if not np.array_equal(series.time.values, warming_series.time.values):
         raise ValueError("The metric and the global series must have the same days.")
     width = neighborhood_steps(detrending_scale)
@@ -339,7 +375,7 @@ def _compute_trends(series, warming_series, detrending_scale):
     n_years = (g.size - (width - 1)) // YEAR
     if n_years < 3:
         raise ValueError("Too few whole years for the shuffle test.")
-    g_adjusted = g[:, None] - _day_of_year_mean(g[:, None], np.ones((g.size, 1), bool), day, width)
+    g_adjusted = g[:, None] - _day_of_year_mean(g[:, None], np.ones((g.size, 1)), day, width)
 
     # the same shuffles for every cell: for each year start, N_PER_OFFSET orders of the years
     rng = np.random.default_rng(SEED)
@@ -350,10 +386,11 @@ def _compute_trends(series, warming_series, detrending_scale):
     fields, shuffle_area = _run_chunks(
         series,
         slice(first, last + 1),
-        lambda values: _trend_chunk(values, g_adjusted, day, width, permutations),
+        lambda values: _trend_chunk(values, g_adjusted, day, width, permutations, regression_weights),
     )
     attrs = {
         "regression_scale": "daily",
+        "regression_weights": regression_weights,
         "first_day": str(days.values[0])[:10],
         "last_day": str(days.values[-1])[:10],
         "n_years": int(n_years),
@@ -366,6 +403,7 @@ def annual_metric_means(values, row_year, years, half):
 
     The first and last ``half`` days of the record, where the runs are cut by the
     ends of the record, are left out. A year with no valid day is missing.
+    Used by ``spell_metrics.py``, not by the regressions.
     """
     usable = np.isfinite(values)
     usable[:half] = False
@@ -377,93 +415,6 @@ def annual_metric_means(values, row_year, years, half):
         total = np.where(usable[rows], values[rows], 0.0).sum(axis=0)
         means[index] = np.where(count > 0, total / np.maximum(count, 1), np.nan)
     return means
-
-
-def _annual_slope_and_null(y, g, permutations):
-    """Return the slope of the yearly means ``y`` (year, cell) on ``g`` (year), and the shuffled slopes.
-
-    ``permutations`` is (shuffle, year): the year of ``y`` that moves into each place.
-    A cell with a missing year has no slope.
-    """
-    centered = g - g.mean()
-    sxx = centered @ centered
-    complete = np.isfinite(y).all(axis=0)
-    y = np.where(complete, y, 0.0)
-    slope = centered @ y / sxx
-    null = np.array([centered @ y[order] for order in permutations]) / sxx
-    return np.where(complete, slope, np.nan), np.where(complete, null, np.nan)
-
-
-def _annual_year_correlation(y, g, slope):
-    """Return rho and the effective number of years from the yearly regression scores.
-
-    The score of a year is its residual times its centered G. Rho is the lag-1
-    correlation of the centered scores, kept between 0 and 0.95, and
-    n_eff = n_years (1 - rho) / (1 + rho).
-    """
-    centered = (g - g.mean())[:, None]
-    score = ((y - y.mean(axis=0)) - slope * centered) * centered
-    score = score - score.mean(axis=0)
-    spread = (score**2).sum(axis=0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        rho = np.where(spread > 0, (score[1:] * score[:-1]).sum(axis=0) / spread, 0.0)
-    rho = np.clip(rho, 0.0, 0.95)
-    return rho, y.shape[0] * (1 - rho) / (1 + rho)
-
-
-def _annual_trend_chunk(y, g, permutations):
-    """Return the slope, p-value and related fields of the yearly values ``y`` (year, cell), and the shuffled slopes."""
-    slope, null = _annual_slope_and_null(y, g, permutations)
-    rho, n_eff = _annual_year_correlation(y, g, slope)
-    null_sd, p, crit = _significance(slope, null, rho, n_eff)
-    fields = {
-        "slope": slope,
-        "mean": y.mean(axis=0),
-        "p": p,
-        "rho": rho,
-        "n_eff": n_eff,
-        "null_sd": null_sd,
-        "crit": crit,
-    }
-    return fields, null
-
-
-def _compute_annual_trends(series, annual_series, detrending_scale):
-    """Return the regression of the yearly values of one metric on the yearly mean of G, as a Dataset.
-
-    ``series`` is either daily (dimension ``time``), and then each year is the mean over
-    its valid days, or already one value per year (dimension ``year``).
-    """
-    width = neighborhood_steps(detrending_scale)
-    has_g = annual_series.dropna("year")
-    if "year" in series.dims:
-        years = np.intersect1d(has_g["year"].values, series["year"].values)
-        dim, to_yearly = "year", lambda values: values
-        series = series.sel(year=years)
-    else:
-        years = has_g["year"].values
-        row_year = np.asarray(series.time.dt.year.values)
-        half = (width - 1) // 2
-        dim = "time"
-        to_yearly = lambda values: annual_metric_means(values, row_year, years, half)
-    g = np.asarray(has_g.sel(year=years).values, dtype=np.float64)
-    if years.size < 3:
-        raise ValueError("Too few years with a global mean for the shuffle test.")
-    rng = np.random.default_rng(SEED)
-    permutations = np.array([rng.permutation(years.size) for _ in range(N_ANNUAL_SHUFFLES)])
-    fields, shuffle_area = _run_chunks(
-        series,
-        slice(None),
-        lambda values: _annual_trend_chunk(to_yearly(values), g, permutations),
-        dim,
-    )
-    attrs = {
-        "regression_scale": "annual",
-        "first_year": int(years[0]),
-        "last_year": int(years[-1]),
-        "n_years": int(years.size),
-    }
-    return _trend_dataset(series, fields, shuffle_area, attrs)
 
 
 def _open_trends(path):
@@ -512,18 +463,20 @@ def get_warming_trend_relationship(
     departure_source,
     detrending_scale,
     test_box_degrees=None,
+    regression_weights="none",
 ):
     """Return the daily regression of one metric on G for every cell, reading or writing its file.
 
     ``metrics`` is the dataset from ``extreme_metrics`` and ``warming_series`` the
     centered 365-day global mean (missing in its first and last 182 days). The file is
     ``output/metric_trends/{data_source}_{departure_source}_{metric_name}_{detrending_scale}.nc``,
-    with ``_test_box<degrees>deg`` before the extension for a test subset.
+    with ``_eqw`` after the scale for ``regression_weights="equal"`` and
+    ``_test_box<degrees>deg`` before the extension for a test subset.
     """
     return _read_or_compute_trends(
         metrics,
-        lambda series: _compute_trends(series, warming_series, detrending_scale),
-        "",
+        lambda series: _compute_trends(series, warming_series, detrending_scale, regression_weights),
+        _weights_tag(regression_weights),
         data_source,
         departure_source,
         detrending_scale,
@@ -531,68 +484,43 @@ def get_warming_trend_relationship(
     )
 
 
-def get_annual_trend_relationship(
+def _compute_season_trends(series, warming_series, detrending_scale, season, regression_weights="none"):
+    """Return the daily regression of one metric on G using only the days of ``season``.
+
+    The days of the other months are set to missing, and the daily regression leaves
+    missing days out of every sum, so no other change is needed.
+    """
+    in_season = series.time.dt.month.isin(SEASONS[season])
+    masked = series.where(in_season)
+    masked.attrs.update(series.attrs)
+    dataset = _compute_trends(masked, warming_series, detrending_scale, regression_weights)
+    dataset.attrs["season"] = season
+    return dataset
+
+
+def get_season_trend_relationship(
     metrics,
-    annual_series,
+    warming_series,
+    season,
     data_source,
     departure_source,
     detrending_scale,
     test_box_degrees=None,
+    regression_weights="none",
 ):
-    """Return the regression of the yearly means of one metric on the yearly mean of G, reading or writing its file.
+    """Return the daily regression of one metric on G for the days of one season, reading or writing its file.
 
-    ``annual_series`` is the calendar-year global mean, on a ``year`` dimension, missing
-    for years without 365 days. The file is named like the daily one, with ``_annual``
-    after the detrending scale.
+    ``season`` is a key of ``SEASONS`` (DJF is Dec, Jan, Feb). The file is named like the
+    all-days one, with ``_<season>`` after the detrending scale.
     """
     return _read_or_compute_trends(
         metrics,
-        lambda series: _compute_annual_trends(series, annual_series, detrending_scale),
-        "_annual",
+        lambda series: _compute_season_trends(
+            series, warming_series, detrending_scale, season, regression_weights
+        ),
+        f"_{season}{_weights_tag(regression_weights)}",
         data_source,
         departure_source,
         detrending_scale,
         test_box_degrees,
     )
-
-
-def compare_trends(first, second, field="slope"):
-    """Compare two regressions on the same cells, cell by cell.
-
-    ``field`` is the quantity compared: ``slope`` or ``rel_slope`` (the slope as a share
-    of the size of the mean). Only cells with that field and a p-value in both are used,
-    weighted by cos(latitude). Returns a dict with: ``correlation`` of the two fields,
-    ``ratio`` (slope of the second on the first), ``shares`` of the area with p <= 0.05
-    in both, in the first only, in the second only and in neither, ``same_sign`` (the
-    share of the area significant in both where the two fields have the same sign), and
-    ``category`` per cell (-1 not used, 0 neither, 1 first only, 2 second only, 3 both).
-    """
-    for axis in ("latitude", "longitude"):
-        if not np.array_equal(first[axis].values, second[axis].values):
-            raise ValueError("The two regressions are not on the same cells.")
-    x, y = first[field].values, second[field].values
-    p_x, p_y = first["p"].values, second["p"].values
-    used = np.isfinite(x) & np.isfinite(y) & np.isfinite(p_x) & np.isfinite(p_y)
-    weight = np.cos(np.deg2rad(first["latitude"].values)) * used
-    weight = weight / weight.sum()
-    centered_x = np.where(used, x, 0.0) - np.sum(weight * np.where(used, x, 0.0))
-    centered_y = np.where(used, y, 0.0) - np.sum(weight * np.where(used, y, 0.0))
-    covariance = np.sum(weight * centered_x * centered_y)
-    variance_x = np.sum(weight * centered_x**2)
-    variance_y = np.sum(weight * centered_y**2)
-    significant_x = used & (p_x <= SIGNIFICANCE_P)
-    significant_y = used & (p_y <= SIGNIFICANCE_P)
-    category = np.where(used, significant_x + 2 * significant_y, -1)
-    shares = {
-        name: float(np.sum(weight * (category == code)))
-        for name, code in (("neither", 0), ("first_only", 1), ("second_only", 2), ("both", 3))
-    }
-    same_sign = significant_x & significant_y & (np.sign(x) == np.sign(y))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return {
-            "correlation": float(covariance / np.sqrt(variance_x * variance_y)),
-            "ratio": float(covariance / variance_x),
-            "shares": shares,
-            "same_sign": float(np.sum(weight * same_sign) / shares["both"]),
-            "category": category,
-        }
